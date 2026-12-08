@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arsip Dokumen Balai Desa - AES-256-GCM</title>
+<script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<style type="text/tailwindcss">
+.in{@apply w-full rounded-lg border border-slate-300 px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500}
+.bt{@apply bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg px-5 py-2 transition disabled:opacity-50}
+.lb{@apply block text-sm font-medium text-slate-700 mb-1}
+.card{@apply bg-white rounded-2xl shadow p-5}
+.mono{font-family:ui-monospace,Menlo,Consolas,monospace;word-break:break-all}
+</style>
+</head>
+<body class="min-h-screen bg-slate-100 text-slate-800">
+<div id="app"></div>
+<div id="modal" class="hidden fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4"></div>
+<div id="toast" class="hidden fixed bottom-4 right-4 z-50 rounded-lg px-4 py-2 text-sm text-white shadow-lg"></div>
+<script>
+const $=s=>document.querySelector(s),enc=new TextEncoder(),sub=crypto.subtle;
+const L=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}},S=(k,v)=>localStorage.setItem(k,JSON.stringify(v));
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const b64=u=>{let s='';new Uint8Array(u).forEach(x=>s+=String.fromCharCode(x));return btoa(s)},ub=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+const hex=u=>[...new Uint8Array(u)].map(x=>x.toString(16).padStart(2,'0')).join(''),rnd=n=>crypto.getRandomValues(new Uint8Array(n));
+const fsz=b=>b<1024?b+' B':b<1048576?(b/1024).toFixed(1)+' KB':(b/1048576).toFixed(1)+' MB';
+const fdt=s=>new Date(s).toLocaleString('id-ID',{timeZone:'Asia/Jakarta',dateStyle:'medium',timeStyle:'short'});
+const KAT={surat_keterangan:'Surat Keterangan',sk_kades:'Keputusan Kepala Desa',arsip_kependudukan:'Arsip Kependudukan',surat_masuk:'Surat Masuk',surat_keluar:'Surat Keluar'};
+const ACT={login:'Login Berhasil',login_failed:'Login Gagal',upload:'Upload & Enkripsi',download:'Dekripsi & Unduh',delete:'Hapus Dokumen',integrity_fail:'Dekripsi Gagal',user_create:'Tambah User',user_update:'Ubah Role',user_deactivate:'Nonaktifkan User',user_activate:'Aktifkan User',password_reset:'Reset Password',user_delete:'Hapus User'};
+const DEMO_PASS='BalaiDesa-Demo-2026',PW={admin:'AdminDesa2026!',warga:'WargaDesa2026!'};
+/* ---------- IndexedDB (payload terenkripsi) ---------- */
+let _db;const idb=()=>_db||(_db=new Promise((ok,no)=>{const r=indexedDB.open('arsipdesa',1);r.onupgradeneeded=()=>r.result.createObjectStore('blobs');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)}));
+const tx=async(m,f)=>{const d=await idb();return new Promise((ok,no)=>{const t=d.transaction('blobs',m),q=f(t.objectStore('blobs'));t.oncomplete=()=>ok(q.result);t.onerror=()=>no(t.error)})};
+const bGet=k=>tx('readonly',s=>s.get(k)),bPut=(k,v)=>tx('readwrite',s=>s.put(v,k)),bDel=k=>tx('readwrite',s=>s.delete(k)),bClr=()=>tx('readwrite',s=>s.clear());
+/* ---------- Kriptografi: AES-256-GCM + PBKDF2 (adaptasi cryptoService.js) ---------- */
+const kek=async(p,salt,u)=>sub.deriveKey({name:'PBKDF2',salt,iterations:150000,hash:'SHA-256'},await sub.importKey('raw',enc.encode(p),'PBKDF2',false,['deriveKey']),{name:'AES-GCM',length:256},false,u);
+const sha=async b=>hex(await sub.digest('SHA-256',b));
+async function encryptFile(buf,pass){
+  const dek=rnd(32),iv=rnd(12),salt=rnd(16),wiv=rnd(12);                       // DEK unik per file, IV unik
+  const full=new Uint8Array(await sub.encrypt({name:'AES-GCM',iv},await sub.importKey('raw',dek,'AES-GCM',false,['encrypt']),buf));
+  const wrapped=await sub.encrypt({name:'AES-GCM',iv:wiv},await kek(pass,salt,['encrypt']),dek); // DEK dibungkus kunci turunan passphrase
+  return{ct:full.slice(0,-16).buffer,meta:{iv:b64(iv),auth_tag:b64(full.slice(-16)),salt:b64(salt),wiv:b64(wiv),wrapped_dek:b64(wrapped),sha256_plain:await sha(buf)}};
+}
+async function decryptFile(d,pass){
+  let dek;try{dek=await sub.decrypt({name:'AES-GCM',iv:ub(d.wiv)},await kek(pass,ub(d.salt),['decrypt']),ub(d.wrapped_dek))}catch{throw new Error('KEY')}
+  const ct=await bGet(d.stored_name);if(!ct)throw new Error('INTEGRITY');
+  const full=new Uint8Array(ct.byteLength+16);full.set(new Uint8Array(ct));full.set(ub(d.auth_tag),ct.byteLength);
+  let plain;try{plain=await sub.decrypt({name:'AES-GCM',iv:ub(d.iv)},await sub.importKey('raw',dek,'AES-GCM',false,['decrypt']),full)}catch{throw new Error('INTEGRITY')}
+  if(await sha(plain)!==d.sha256_plain)throw new Error('INTEGRITY');return plain;
+}
+const hpw=async(p,s)=>hex(await sub.deriveBits({name:'PBKDF2',salt:s,iterations:100000,hash:'SHA-256'},await sub.importKey('raw',enc.encode(p),'PBKDF2',false,['deriveBits']),256));
+const mkUser=async(name,email,pw,role,act=1)=>{const s=rnd(16);return{name,email,salt:b64(s),hash:await hpw(pw,s),role,is_active:act,created_at:new Date().toISOString()}};
+/* ---------- Validator file (adaptasi fileValidator.js) ---------- */
+const SIG={pdf:[0x25,0x50,0x44,0x46],png:[0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A],jpg:[0xFF,0xD8,0xFF],docx:[0x50,0x4B,3,4]};
+const EXT={pdf:'pdf',png:'png',jpg:'jpg',jpeg:'jpg',docx:'docx'};
+const MIME={pdf:'application/pdf',png:'image/png',jpg:'image/jpeg',docx:'application/vnd.openxmlformats-officedocument.wordprocessingml.document'};
+const validate=(u8,name)=>{const t=name.includes('.')&&EXT[name.split('.').pop().toLowerCase()];return t&&SIG[t].every((b,i)=>u8[i]===b)?MIME[t]:null};
+/* ---------- "Database" (localStorage) ---------- */
+const users=()=>L('ad_users',[]),docs=()=>L('ad_docs',[]);
+const nid=t=>{const q=L('ad_seq',{});q[t]=(q[t]||0)+1;S('ad_seq',q);return q[t]};
+let me=null,view='docs',F={q:'',cat:'',acc:'',act:'',aq:''};
+const audit=(action,doc=null,uid,detail=null,at)=>{const a=L('ad_audit',[]);a.push({id:nid('a'),user_id:uid===undefined?(me?me.id:null):uid,document_id:doc,action,ip:'browser-lokal',detail,created_at:at||new Date().toISOString()});S('ad_audit',a)};
+const mkPdf=t=>{const c=`BT /F1 14 Tf 20 100 Td (${t}) Tj ET`;return enc.encode(`%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 400 200]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n4 0 obj<</Length ${c.length}>>stream\n${c}\nendstream endobj\n5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF`)};
+async function addDoc(title,category,name,mime,u8,access,uid,pass,at){
+  const {ct,meta}=await encryptFile(u8,pass),sn=crypto.randomUUID();await bPut(sn,ct);
+  const d={id:nid('d'),title,category,original_name:name,mime_type:mime,size_bytes:u8.length,stored_name:sn,...meta,key_version:1,access_level:access,uploaded_by:uid,created_at:at||new Date().toISOString(),deleted_at:null};
+  S('ad_docs',[...docs(),d]);return d;
+}
+async function seed(){
+  localStorage.clear();await bClr();const t=h=>new Date(Date.now()-h*36e5).toISOString();
+  S('ad_users',[{id:1,...await mkUser('Kepala Desa (Admin)','admin@desa.go.id',PW.admin,'admin')},{id:2,...await mkUser('Warga Demo','warga@desa.go.id',PW.warga,'warga')},{id:3,...await mkUser('Siti Aminah','siti@desa.go.id',PW.warga,'warga',0)}]);
+  S('ad_seq',{u:3});audit('user_create',null,1,'admin@desa.go.id (admin)',t(72));
+  const a=await addDoc('Surat Keterangan Domisili - Budi','surat_keterangan','sk-domisili-budi.pdf',MIME.pdf,mkPdf('Surat Keterangan Domisili (DUMMY)'),'publik',1,DEMO_PASS,t(48));
+  const b=await addDoc('SK Kepala Desa No. 12/2026','sk_kades','sk-kades-12-2026.pdf',MIME.pdf,mkPdf('SK Kepala Desa 12/2026 (DUMMY)'),'internal',1,DEMO_PASS,t(30));
+  const c=await addDoc('Arsip KK RT 03','arsip_kependudukan','arsip-kk-rt03.pdf',MIME.pdf,mkPdf('Arsip Kependudukan RT 03 (DUMMY)'),'internal',1,DEMO_PASS,t(10));
+  [[ 'login',null,1,null,50],['upload',a.id,1,null,48],['upload',b.id,1,null,30],['login_failed',null,null,'warga@desa.go.id',20],['login',null,2,null,12],['upload',c.id,1,null,10],['download',a.id,2,null,11]].forEach(x=>audit(x[0],x[1],x[2],x[3],t(x[4])));
+}
+/* ---------- UI helpers ---------- */
+const toast=(m,ok=true)=>{const e=$('#toast');e.textContent=m;e.className='fixed bottom-4 right-4 z-50 rounded-lg px-4 py-2 text-sm text-white shadow-lg '+(ok?'bg-emerald-600':'bg-red-600');setTimeout(()=>e.classList.add('hidden'),3500)};
+const modal=h=>{const m=$('#modal');m.innerHTML=`<div class="bg-white rounded-2xl shadow-xl w-full max-w-lg max-h-[90vh] overflow-y-auto p-6">${h}</div>`;m.classList.remove('hidden')};
+const closeM=()=>$('#modal').classList.add('hidden');
+const err=(id,m)=>{const e=$(id);e.textContent=m;e.classList.remove('hidden')};
+const ERR='hidden text-sm text-red-600 bg-red-50 rounded-lg px-3 py-2 mt-2';
+const resetBtn='<button data-a="reset" class="text-xs underline">Reset Data Demo</button>';
+function sess(){const id=Number(sessionStorage.getItem('ad_sess'));me=users().find(u=>u.id===id&&u.is_active)||null;if(!me)sessionStorage.removeItem('ad_sess');return me}
+function render(){
+  if(!sess())return login();
+  if(me.role!=='admin'&&view!=='docs')view='docs';
+  const nav=(v,l,adm)=>adm&&me.role!=='admin'?'':`<a href="#" data-a="nav" data-v="${v}" class="${view===v?'underline':'hover:underline'} underline-offset-4">${l}</a>`;
+  $('#app').innerHTML=`<header class="bg-emerald-700 text-white shadow"><div class="max-w-6xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-2"><div class="flex items-center gap-6"><span class="font-bold">🔒 Arsip Balai Desa</span><nav class="flex gap-4 text-sm">${nav('docs','Dokumen')}${nav('audit','Audit Log',1)}${nav('users','Pengguna',1)}</nav></div><div class="flex items-center gap-3 text-sm"><span>${esc(me.name)} (${me.role})</span>${resetBtn}<button data-a="logout" class="bg-white/15 hover:bg-white/25 rounded-lg px-3 py-1">Keluar</button></div></div></header><main class="max-w-6xl mx-auto px-4 py-6 space-y-6" id="main"></main>`;
+  ({docs:vDocs,audit:vAudit,users:vUsers})[view]();
+}
+function login(){
+  $('#app').innerHTML=`<div class="min-h-screen flex items-center justify-center p-4"><div class="w-full max-w-sm bg-white rounded-2xl shadow-lg p-8"><div class="text-center mb-6"><div class="mx-auto mb-3 w-12 h-12 rounded-full bg-emerald-600 text-white flex items-center justify-center text-2xl">🔒</div><h1 class="text-xl font-bold">Arsip Dokumen Balai Desa</h1><p class="text-sm text-slate-500">Dilindungi enkripsi AES-256-GCM</p></div>
+<form id="fLogin" class="space-y-4"><div><label class="lb">Email</label><input id="em" type="email" required class="in"></div><div><label class="lb">Password</label><input id="pw" type="password" required class="in"></div><p id="le" class="${ERR}"></p><button class="bt w-full">Masuk</button></form>
+<div class="mt-5 border-t pt-4"><p class="text-xs font-semibold text-slate-500 mb-2">Quick Login Demo</p><div class="grid grid-cols-2 gap-2"><button data-a="quick" data-r="admin" class="rounded-lg bg-emerald-50 text-emerald-700 py-2 text-sm hover:bg-emerald-100">Admin</button><button data-a="quick" data-r="warga" class="rounded-lg bg-sky-100 text-sky-700 py-2 text-sm hover:bg-sky-200">Warga</button></div>
+<p class="text-xs text-slate-500 mt-3">admin@desa.go.id / ${PW.admin}<br>warga@desa.go.id / ${PW.warga}<br>Passphrase dekripsi dokumen contoh: <b>${DEMO_PASS}</b></p><div class="mt-2 text-slate-500">${resetBtn}</div></div></div></div>`;
+  $('#fLogin').onsubmit=e=>{e.preventDefault();doLogin($('#em').value,$('#pw').value)};
+}
+async function doLogin(email,pw){
+  email=email.trim().toLowerCase();const u=users().find(x=>x.email===email&&x.is_active);
+  const ok=u?(await hpw(pw,ub(u.salt)))===u.hash:(await hpw(pw,new Uint8Array(16)),false);
+  if(!ok){audit('login_failed',null,u?u.id:null,u?null:email);return err('#le','Email atau password salah')}
+  sessionStorage.setItem('ad_sess',u.id);me=u;audit('login');view='docs';render();
+}
+/* ---------- Dokumen ---------- */
+function vDocs(){
+  const adm=me.role==='admin';
+  $('#main').innerHTML=`<div id="stat" class="grid grid-cols-2 md:grid-cols-4 gap-4"></div>
+${adm?`<section class="card"><h2 class="font-semibold mb-4">Unggah Dokumen Baru</h2><form id="fUp" class="grid gap-4 md:grid-cols-2"><div class="md:col-span-2"><label class="lb">Judul Dokumen</label><input id="t" required maxlength="200" class="in"></div>
+<div><label class="lb">Kategori</label><select id="c" class="in">${Object.entries(KAT).map(([k,v])=>`<option value="${k}">${v}</option>`).join('')}</select></div>
+<div><label class="lb">Tingkat Akses</label><select id="a" class="in"><option value="internal">Internal (hanya admin)</option><option value="publik">Publik (warga boleh unduh)</option></select></div>
+<div><label class="lb">File (PDF, DOCX, JPG, PNG; maks 10 MB)</label><input id="f" type="file" required accept=".pdf,.docx,.jpg,.jpeg,.png" class="w-full text-sm file:mr-3 file:rounded-lg file:border-0 file:bg-emerald-50 file:px-4 file:py-2 file:text-emerald-700"></div>
+<div><label class="lb">Passphrase Enkripsi (min. 8 karakter)</label><input id="p" type="text" value="${DEMO_PASS}" minlength="8" required class="in"></div>
+<div class="md:col-span-2"><button id="bu" class="bt">Enkripsi &amp; Simpan</button><p id="ue" class="${ERR}"></p></div></form></section>`:''}
+<section class="card"><h2 class="font-semibold mb-4">Daftar Dokumen</h2><div class="grid gap-3 md:grid-cols-3 mb-4"><input id="q" placeholder="Cari judul / nama file..." class="in" value="${esc(F.q)}"><select id="fc" class="in"><option value="">Semua kategori</option>${Object.entries(KAT).map(([k,v])=>`<option value="${k}">${v}</option>`).join('')}</select><select id="fa" class="in"><option value="">Semua akses</option><option value="internal">Internal</option><option value="publik">Publik</option></select></div>
+<div class="overflow-x-auto"><table class="w-full text-sm text-left"><thead class="text-slate-500 border-b"><tr><th class="py-2 pr-4">Judul</th><th class="py-2 pr-4">Kategori</th><th class="py-2 pr-4">Ukuran</th><th class="py-2 pr-4">Akses</th><th class="py-2 pr-4">Diunggah</th><th class="py-2">Aksi</th></tr></thead><tbody id="tb"></tbody></table></div></section>`;
+  $('#fc').value=F.cat;$('#fa').value=F.acc;
+  $('#q').oninput=e=>{F.q=e.target.value;fillDocs()};$('#fc').onchange=e=>{F.cat=e.target.value;fillDocs()};$('#fa').onchange=e=>{F.acc=e.target.value;fillDocs()};
+  if(adm)$('#fUp').onsubmit=upload;fillDocs();
+}
+const visDocs=()=>docs().filter(d=>!d.deleted_at&&(me.role==='admin'||d.access_level==='publik'));
+function fillDocs(){
+  const all=visDocs(),q=F.q.toLowerCase(),r=all.filter(d=>(!q||(d.title+d.original_name).toLowerCase().includes(q))&&(!F.cat||d.category===F.cat)&&(!F.acc||d.access_level===F.acc)).reverse();
+  const st=(l,v)=>`<div class="card"><p class="text-xs text-slate-500">${l}</p><p class="text-2xl font-bold">${v}</p></div>`;
+  $('#stat').innerHTML=st('Total Dokumen',all.length)+st('Terenkripsi AES-256-GCM',all.length)+st('Publik',all.filter(d=>d.access_level==='publik').length)+st('Total Ukuran',fsz(all.reduce((s,d)=>s+d.size_bytes,0)));
+  $('#tb').innerHTML=r.length?r.map(d=>`<tr class="border-b last:border-0"><td class="py-3 pr-4 font-medium">${esc(d.title)}<div class="text-xs text-slate-400">${esc(d.original_name)}</div></td><td class="py-3 pr-4">${esc(KAT[d.category])}</td><td class="py-3 pr-4">${fsz(d.size_bytes)}</td><td class="py-3 pr-4"><span class="rounded-full px-2 py-0.5 text-xs ${d.access_level==='publik'?'bg-sky-100 text-sky-700':'bg-amber-100 text-amber-700'}">${d.access_level}</span></td><td class="py-3 pr-4 whitespace-nowrap">${fdt(d.created_at)}</td><td class="py-3 whitespace-nowrap"><button data-a="detail" data-id="${d.id}" class="text-violet-700 hover:underline mr-3">Detail Kripto</button><button data-a="unduh" data-id="${d.id}" class="text-emerald-700 hover:underline mr-3">Unduh</button>${me.role==='admin'?`<button data-a="hapus" data-id="${d.id}" class="text-red-600 hover:underline">Hapus</button>`:''}</td></tr>`).join(''):'<tr><td colspan="6" class="py-6 text-center text-slate-400">Belum ada dokumen.</td></tr>';
+}
+async function upload(e){
+  e.preventDefault();if(me.role!=='admin')return;const bt=$('#bu'),fl=$('#f').files[0];$('#ue').classList.add('hidden');
+  try{
+    if(fl.size>10*1048576)throw new Error('Ukuran file maksimal 10 MB');
+    const u8=new Uint8Array(await fl.arrayBuffer()),mime=validate(u8,fl.name);
+    if(!mime)throw new Error('Hanya PDF, DOCX, JPG, atau PNG yang isinya sesuai ekstensi');
+    bt.disabled=true;bt.textContent='Mengenkripsi...';
+    const d=await addDoc($('#t').value.slice(0,200),$('#c').value,fl.name.slice(0,255),mime,u8,$('#a').value,me.id,$('#p').value);
+    audit('upload',d.id,undefined,'AES-256-GCM');toast('Dokumen terenkripsi dan tersimpan');vDocs();
+  }catch(x){err('#ue',x.message);bt.disabled=false;bt.textContent='Enkripsi & Simpan'}
+}
+async function detail(id){
+  const d=docs().find(x=>x.id===id);if(!d)return;const ct=await bGet(d.stored_name),pv=ct?hex(ct.slice(0,48)):'(blob tidak ditemukan)';
+  const row=(k,v)=>`<tr class="border-b"><td class="py-1.5 pr-3 text-slate-500 align-top whitespace-nowrap">${k}</td><td class="py-1.5 mono text-xs">${v}</td></tr>`;
+  modal(`<h3 class="font-bold mb-1">Detail Kriptografi</h3><p class="text-sm text-slate-500 mb-3">${esc(d.title)}</p><table class="w-full text-sm">${row('Algoritma','AES-256-GCM (Web Crypto API)')}${row('Derivasi kunci','PBKDF2-SHA256, 150.000 iterasi')}${row('IV (12 byte)',d.iv)}${row('Auth Tag (16 byte)',d.auth_tag)}${row('Salt KEK',d.salt)}${row('DEK terbungkus',d.wrapped_dek)}${row('SHA-256 asli',d.sha256_plain)}${row('Versi kunci',d.key_version)}${row('Ukuran asli',fsz(d.size_bytes))}${row('Ukuran ciphertext',ct?fsz(ct.byteLength):'-')}${row('Ciphertext (hex, 48 byte awal)',pv)}${row('Status integritas','<span class="text-emerald-700 font-sans">Terlindungi GCM Tag + SHA-256 (diverifikasi saat dekripsi)</span>')}</table>
+<div class="flex flex-wrap gap-2 mt-4"><button data-a="unduh" data-id="${id}" class="bt">Dekripsi &amp; Unduh</button>${me.role==='admin'?`<button data-a="tamper" data-id="${id}" class="rounded-lg bg-amber-100 text-amber-700 px-4 py-2 text-sm">Simulasi Manipulasi Ciphertext</button>`:''}<button data-a="close" class="rounded-lg bg-slate-100 px-4 py-2 text-sm">Tutup</button></div>`);
+}
+function askPass(id){
+  const d=docs().find(x=>x.id===id);if(!d||d.deleted_at||(me.role!=='admin'&&d.access_level!=='publik'))return toast('Anda tidak memiliki hak akses',false);
+  modal(`<h3 class="font-bold mb-1">Dekripsi &amp; Unduh</h3><p class="text-sm text-slate-500 mb-3">${esc(d.title)}</p><form id="fp"><label class="lb">Passphrase dokumen</label><input id="pp" type="password" required class="in"><p id="pe" class="${ERR}"></p><div class="flex gap-2 mt-4"><button class="bt">Dekripsi</button><button type="button" data-a="close" class="rounded-lg bg-slate-100 px-4 py-2 text-sm">Batal</button></div></form><p class="text-xs text-slate-400 mt-3">Dokumen contoh: ${DEMO_PASS}</p>`);
+  $('#fp').onsubmit=async e=>{e.preventDefault();
+    try{const p=await decryptFile(d,$('#pp').value);audit('download',id);const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([p],{type:d.mime_type}));a.download=d.original_name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5e3);closeM();toast('Dekripsi berhasil, file diunduh')}
+    catch(x){const k=x.message==='KEY';audit('integrity_fail',id,undefined,k?'Passphrase salah, kunci DEK gagal dibuka':'Verifikasi GCM Tag/SHA-256 gagal (data dimanipulasi)');err('#pe',k?'Dekripsi ditolak: passphrase salah.':'Dokumen gagal diverifikasi (rusak atau dimanipulasi).')}};
+}
+async function tamper(id){
+  const d=docs().find(x=>x.id===id),ct=new Uint8Array(await bGet(d.stored_name));ct[0]^=0xFF;await bPut(d.stored_name,ct.buffer);toast('Ciphertext dimodifikasi. Coba dekripsi: integritas akan gagal.',false);detail(id);
+}
+function hapus(id){
+  const d=docs().find(x=>x.id===id);if(me.role!=='admin'||!confirm(`Hapus dokumen "${d.title}"?`))return;
+  S('ad_docs',docs().map(x=>x.id===id?{...x,deleted_at:new Date().toISOString()}:x));bDel(d.stored_name);audit('delete',id);toast('Dokumen dihapus');fillDocs();
+}
+/* ---------- Audit Log ---------- */
+function vAudit(){
+  $('#main').innerHTML=`<section class="card"><h2 class="font-semibold mb-4">Audit Log</h2><div class="grid gap-3 md:grid-cols-2 mb-4"><input id="aq" placeholder="Cari pelaku, dokumen, detail..." class="in" value="${esc(F.aq)}"><select id="ac" class="in"><option value="">Semua aktivitas</option>${Object.entries(ACT).map(([k,v])=>`<option value="${k}">${v}</option>`).join('')}</select></div><div class="overflow-x-auto"><table class="w-full text-sm text-left"><thead class="text-slate-500 border-b"><tr><th class="py-2 pr-4">Waktu</th><th class="py-2 pr-4">Aktivitas</th><th class="py-2 pr-4">Pelaku</th><th class="py-2 pr-4">Dokumen</th><th class="py-2">Detail</th></tr></thead><tbody id="tb"></tbody></table></div></section>`;
+  $('#ac').value=F.act;$('#aq').oninput=e=>{F.aq=e.target.value;fillAudit()};$('#ac').onchange=e=>{F.act=e.target.value;fillAudit()};fillAudit();
+}
+function fillAudit(){
+  const U=users(),D=docs(),q=F.aq.toLowerCase();
+  const r=L('ad_audit',[]).map(a=>{const u=U.find(x=>x.id===a.user_id),d=D.find(x=>x.id===a.document_id);return{...a,u:u?`${u.name} (${u.email})`:'-',d:d?d.title:'-'}})
+   .filter(a=>(!F.act||a.action===F.act)&&(!q||(a.u+a.d+(a.detail||'')+ACT[a.action]).toLowerCase().includes(q))).reverse().slice(0,200);
+  const bad=a=>a==='login_failed'||a==='integrity_fail'?'bg-red-100 text-red-700':a==='delete'||a==='user_delete'?'bg-amber-100 text-amber-700':'bg-emerald-50 text-emerald-700';
+  $('#tb').innerHTML=r.length?r.map(a=>`<tr class="border-b last:border-0"><td class="py-2 pr-4 whitespace-nowrap">${fdt(a.created_at)}</td><td class="py-2 pr-4"><span class="rounded-full px-2 py-0.5 text-xs ${bad(a.action)}">${ACT[a.action]}</span></td><td class="py-2 pr-4">${esc(a.u)}</td><td class="py-2 pr-4">${esc(a.d)}</td><td class="py-2 text-slate-500">${esc(a.detail||'')}</td></tr>`).join(''):'<tr><td colspan="5" class="py-6 text-center text-slate-400">Tidak ada log.</td></tr>';
+}
+/* ---------- Pengguna ---------- */
+const cekPw=p=>p.length<12?'Password minimal 12 karakter':p.length>72?'Password maksimal 72 karakter':!/[A-Za-z]/.test(p)||!/\d/.test(p)?'Password harus mengandung huruf dan angka':null;
+function vUsers(){
+  $('#main').innerHTML=`<section class="card"><h2 class="font-semibold mb-4">Tambah Pengguna</h2><form id="fu" class="grid gap-4 md:grid-cols-2"><div><label class="lb">Nama</label><input id="n" required maxlength="100" class="in"></div><div><label class="lb">Email</label><input id="e" type="email" required class="in"></div><div><label class="lb">Password (min. 12, huruf+angka)</label><input id="p" type="text" required class="in"></div><div><label class="lb">Role</label><select id="r" class="in"><option value="warga">warga</option><option value="admin">admin</option></select></div><div class="md:col-span-2"><button class="bt">Buat Akun</button><p id="ue" class="${ERR}"></p></div></form></section><section class="card"><h2 class="font-semibold mb-4">Daftar Pengguna</h2><div class="overflow-x-auto"><table class="w-full text-sm text-left"><thead class="text-slate-500 border-b"><tr><th class="py-2 pr-4">Nama</th><th class="py-2 pr-4">Email</th><th class="py-2 pr-4">Role</th><th class="py-2 pr-4">Status</th><th class="py-2">Aksi</th></tr></thead><tbody id="tb"></tbody></table></div></section>`;
+  $('#fu').onsubmit=async e=>{e.preventDefault();const n=$('#n').value.trim(),em=$('#e').value.trim().toLowerCase(),p=$('#p').value,s=cekPw(p);
+    if(s)return err('#ue',s);if(users().some(u=>u.email===em))return err('#ue','Email sudah terdaftar');
+    const r=$('#r').value;S('ad_users',[...users(),{id:nid('u'),...await mkUser(n,em,p,r)}]);audit('user_create',null,undefined,`${em} (${r})`);toast('Akun berhasil dibuat');vUsers()};
+  fillUsers();
+}
+function fillUsers(){
+  $('#tb').innerHTML=users().map(u=>{const self=u.id===me.id,b=(a,l,c='text-emerald-700')=>self?'':`<button data-a="${a}" data-id="${u.id}" class="${c} hover:underline mr-3">${l}</button>`;
+    return`<tr class="border-b last:border-0"><td class="py-3 pr-4 font-medium">${esc(u.name)}</td><td class="py-3 pr-4">${esc(u.email)}</td><td class="py-3 pr-4"><span class="rounded-full px-2 py-0.5 text-xs ${u.role==='admin'?'bg-violet-100 text-violet-700':'bg-sky-100 text-sky-700'}">${u.role}</span></td><td class="py-3 pr-4">${u.is_active?'Aktif':'<span class="text-red-600">Nonaktif</span>'}</td><td class="py-3 whitespace-nowrap">${b('role','Ubah role')}${b('aktif',u.is_active?'Nonaktifkan':'Aktifkan','text-amber-700')}<button data-a="rpw" data-id="${u.id}" class="text-emerald-700 hover:underline mr-3">Reset password</button>${b('udel','Hapus','text-red-600')}${self?'<span class="text-xs text-slate-400">(akun Anda)</span>':''}</td></tr>`}).join('');
+}
+function userAct(a,id){
+  if(me.role!=='admin'||(id===me.id&&a!=='rpw'))return;const U=users(),u=U.find(x=>x.id===id);if(!u)return;
+  if(a==='role'){const r=u.role==='admin'?'warga':'admin';S('ad_users',U.map(x=>x.id===id?{...x,role:r}:x));audit('user_update',null,undefined,`${u.email}: role ${u.role} → ${r}`)}
+  if(a==='aktif'){S('ad_users',U.map(x=>x.id===id?{...x,is_active:u.is_active?0:1}:x));audit(u.is_active?'user_deactivate':'user_activate',null,undefined,u.email)}
+  if(a==='udel'){if(!confirm(`Hapus pengguna ${u.email}?`))return;S('ad_users',U.filter(x=>x.id!==id));audit('user_delete',null,undefined,u.email)}
+  if(a==='rpw'){modal(`<h3 class="font-bold mb-3">Reset Password: ${esc(u.email)}</h3><form id="fr"><input id="np" type="text" required class="in" placeholder="Password baru (min. 12, huruf+angka)"><p id="re" class="${ERR}"></p><div class="flex gap-2 mt-4"><button class="bt">Simpan</button><button type="button" data-a="close" class="rounded-lg bg-slate-100 px-4 py-2 text-sm">Batal</button></div></form>`);
+    $('#fr').onsubmit=async e=>{e.preventDefault();const p=$('#np').value,s=cekPw(p);if(s)return err('#re',s);const sl=rnd(16);const h=await hpw(p,sl);S('ad_users',users().map(x=>x.id===id?{...x,salt:b64(sl),hash:h}:x));audit('password_reset',null,undefined,u.email);closeM();toast('Password berhasil diganti')};return}
+  fillUsers();toast('Perubahan disimpan');
+}
+/* ---------- Event delegasi ---------- */
+document.addEventListener('click',async e=>{
+  const b=e.target.closest('[data-a]');if(!b)return;const a=b.dataset.a,id=Number(b.dataset.id);
+  if(a==='close'||e.target.id==='modal')return closeM();
+  if(a==='nav'){e.preventDefault();view=b.dataset.v;return render()}
+  if(a==='logout'){sessionStorage.removeItem('ad_sess');me=null;return render()}
+  if(a==='quick')return doLogin(b.dataset.r==='admin'?'admin@desa.go.id':'warga@desa.go.id',PW[b.dataset.r]);
+  if(a==='reset'){if(!confirm('Kembalikan semua data ke kondisi awal demo?'))return;sessionStorage.removeItem('ad_sess');b.disabled=true;await seed();me=null;view='docs';F={q:'',cat:'',acc:'',act:'',aq:''};render();return toast('Data demo direset')}
+  if(a==='detail')return detail(id);if(a==='unduh'){closeM();return askPass(id)}
+  if(a==='hapus')return hapus(id);if(a==='tamper')return tamper(id);
+  if(['role','aktif','udel','rpw'].includes(a))return userAct(a,id);
+});
+$('#modal').addEventListener('click',e=>{if(e.target.id==='modal')closeM()});
+(async()=>{if(!localStorage.getItem('ad_users'))await seed();render()})();
+</script>
+</body>
+</html>
